@@ -1,0 +1,27 @@
+# Render Blueprint for the HarvestGuard backend.
+# In Render: New > Blueprint > pick this repository. Render asks for the
+# values marked sync: false the first time.
+services:
+  - type: web
+    name: foshol-bachao-api
+    runtime: node
+    plan: free
+    rootDir: harvestguard/backend
+    buildCommand: npm install --omit=dev --no-audit --no-fund
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENWEATHER_API_KEY
+        sync: false
+      - key: FRONTEND_URL
+        sync: false

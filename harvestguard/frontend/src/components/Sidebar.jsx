@@ -4,7 +4,7 @@
 
 import { useState, useEffect } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { getToken, clearAll, getLanguage } from '../utils/localSync';
+import { clearAll, getLanguage } from '../utils/localSync';
 import VoiceChat from './VoiceChat';
 
 const getPages = (lang) => [
@@ -49,7 +49,7 @@ const getPages = (lang) => [
 /**
  * Collapsible Sidebar Navigation
  */
-function Sidebar({ lang, onLangChange }) {
+function Sidebar({ lang }) {
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [isMobileOpen, setIsMobileOpen] = useState(false);
   const [isLogoutHovered, setIsLogoutHovered] = useState(false);
@@ -60,7 +60,6 @@ function Sidebar({ lang, onLangChange }) {
 
   const pages = getPages(lang);
   const currentPath = location.pathname;
-  const currentLang = lang || getLanguage();
 
   const handleLogout = () => {
     clearAll();

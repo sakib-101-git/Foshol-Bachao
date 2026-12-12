@@ -1,5 +1,4 @@
 import { useState, useEffect } from 'react';
-import { t } from '../utils/translations';
 
 // Crop types for Bangladesh
 const CROP_TYPES = [
@@ -272,7 +271,7 @@ function BatchForm({ lang, onSubmit, onCancel }) {
     });
   };
   
-  const getInputStyle = (fieldName) => ({
+  const _getInputStyle = (fieldName) => ({
     ...styles.input,
     ...(focusedField === fieldName ? styles.inputFocus : {})
   });

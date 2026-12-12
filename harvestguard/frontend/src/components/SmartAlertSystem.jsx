@@ -1,6 +1,4 @@
 import { useState, useEffect } from 'react';
-import { getBatches } from '../utils/localSync';
-import { weather } from '../utils/api';
 
 /**
  * B2: Smart Alert System - Decision Engine
@@ -357,6 +355,5 @@ const styles = {
 };
 
 export default SmartAlertSystem;
-export { generateSmartAlert, simulateSMS };
 
 

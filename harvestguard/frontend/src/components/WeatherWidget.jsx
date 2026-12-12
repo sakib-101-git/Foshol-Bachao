@@ -44,7 +44,7 @@ function WeatherWidget({ upazila, lang }) {
         setError(null);
         const data = await weather.get(upazila, lang);
         if (!cancelled) setWeatherData(data);
-      } catch (err) {
+      } catch {
         if (cancelled) return;
         if (retryCount < 2) {
           setRetryCount(c => c + 1);

@@ -1,414 +1,213 @@
-// Batch management routes - CRUD for crop batches
+// Crop batch routes: CRUD, loss tracking, offline sync
 const express = require('express');
 const { v4: uuidv4 } = require('uuid');
-const { authMiddleware } = require('../utils/jwt');
+const { checkBatchBadges } = require('../services/badges');
 
-const router = express.Router();
+const STATUSES = ['active', 'completed', 'sold'];
+const SYNC_FIELDS = ['cropType', 'estimatedWeightKg', 'harvestDate', 'division', 'district', 'upazila',
+  'storageType', 'notes', 'status', 'createdAt'];
 
-module.exports = function(db) {
-  
-  /**
-   * GET /api/batches
-   * Get all batches for current user
-   */
-  router.get('/', authMiddleware, async (req, res) => {
+function positiveNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function serverError(res, label, err) {
+  console.error(`${label}:`, err);
+  res.status(500).json({ error: 'Server error', errorBn: 'সার্ভার ত্রুটি' });
+}
+
+module.exports = function batchRoutes({ store, auth }) {
+  const router = express.Router();
+  router.use(auth.authMiddleware);
+
+  router.get('/', async (req, res) => {
     try {
-      const batches = db.data.batches || [];
-      const userBatches = batches.filter(b => b.userId === req.user.id);
-      
-      res.json({ batches: userBatches });
+      res.json({ batches: await store.listBatches(req.user.id) });
     } catch (err) {
-      console.error('Get batches error:', err);
-      res.status(500).json({ error: 'Server error' });
+      serverError(res, 'Get batches error', err);
     }
   });
-  
-  /**
-   * GET /api/batches/:id
-   * Get single batch by ID
-   */
-  router.get('/:id', authMiddleware, async (req, res) => {
+
+  // Defined before "/:id" so "stats" is not read as an id.
+  router.get('/stats/loss', async (req, res) => {
     try {
-      const batches = db.data.batches || [];
-      const batch = batches.find(b => b.id === req.params.id && b.userId === req.user.id);
-      
-      if (!batch) {
-        return res.status(404).json({ error: 'Batch not found' });
-      }
-      
+      const batches = await store.listBatches(req.user.id);
+      const totalHarvested = batches.reduce((sum, b) => sum + (b.estimatedWeightKg || 0), 0);
+      const totalLost = batches.reduce((sum, b) => sum + (b.totalLossKg || 0), 0);
+      const totalSaved = totalHarvested - totalLost;
+      res.json({
+        totalHarvested,
+        totalLost,
+        totalSaved,
+        successRate: totalHarvested > 0 ? Number(((totalSaved / totalHarvested) * 100).toFixed(1)) : 100,
+        lossEventsCount: await store.countLossEvents(req.user.id),
+        batchesCount: batches.length,
+        activeBatches: batches.filter((b) => b.status === 'active').length,
+      });
+    } catch (err) {
+      serverError(res, 'Get loss stats error', err);
+    }
+  });
+
+  router.get('/:id', async (req, res) => {
+    try {
+      const batch = await store.getBatch(req.user.id, req.params.id);
+      if (!batch) return res.status(404).json({ error: 'Batch not found', errorBn: 'ব্যাচ পাওয়া যায়নি' });
       res.json({ batch });
     } catch (err) {
-      console.error('Get batch error:', err);
-      res.status(500).json({ error: 'Server error' });
+      serverError(res, 'Get batch error', err);
     }
   });
-  
-  /**
-   * POST /api/batches
-   * Create a new batch
-   */
-  router.post('/', authMiddleware, async (req, res) => {
+
+  router.post('/', async (req, res) => {
     try {
-      const { 
-        cropType, 
-        estimatedWeightKg, 
-        harvestDate, 
-        division, 
-        district, 
-        upazila, 
-        storageType, 
-        notes = '' 
-      } = req.body;
-      
-      // Validate required fields
-      if (!cropType || !estimatedWeightKg || !harvestDate || !division || !district || !storageType) {
-        return res.status(400).json({ 
-          error: 'Missing required fields',
-          errorBn: 'প্রয়োজনীয় তথ্য অনুপস্থিত'
-        });
+      const { cropType, estimatedWeightKg, harvestDate, division, district, upazila, storageType, notes = '' } =
+        req.body || {};
+      const weight = positiveNumber(estimatedWeightKg);
+      if (!cropType || !weight || !harvestDate || !division || !district || !storageType) {
+        return res.status(400).json({ error: 'Missing required fields', errorBn: 'প্রয়োজনীয় তথ্য অনুপস্থিত' });
       }
-      
-      const newBatch = {
+      const batch = await store.createBatch({
         id: uuidv4(),
         userId: req.user.id,
         cropType,
-        estimatedWeightKg: Number(estimatedWeightKg),
+        estimatedWeightKg: weight,
         harvestDate,
         division,
         district,
         upazila: upazila || '',
         storageType,
-        notes,
+        notes: String(notes || ''),
         status: 'active',
-        createdAt: new Date().toISOString(),
-        synced: true
-      };
-      
-      db.data.batches.push(newBatch);
-      await db.write();
-      
-      // Check and award badges
-      const userBatches = db.data.batches.filter(b => b.userId === req.user.id);
-      
-      // 🥇 First Harvest Badge - when first batch is created
-      if (userBatches.length === 1) {
-        const existingBadge = db.data.badges.find(
-          b => b.userId === req.user.id && b.key === 'first-harvest'
-        );
-        if (!existingBadge) {
-          db.data.badges.push({
-            id: uuidv4(),
-            userId: req.user.id,
-            key: 'first-harvest',
-            awardedAt: new Date().toISOString()
-          });
-          await db.write();
-        }
-      }
-      
-      // 🏆 1000KG Club Badge - when total weight exceeds 1000kg
-      const totalWeight = userBatches.reduce((sum, b) => sum + (b.estimatedWeightKg || 0), 0);
-      if (totalWeight >= 1000) {
-        const existing1000Badge = db.data.badges.find(
-          b => b.userId === req.user.id && b.key === '1000kg-club'
-        );
-        if (!existing1000Badge) {
-          db.data.badges.push({
-            id: uuidv4(),
-            userId: req.user.id,
-            key: '1000kg-club',
-            awardedAt: new Date().toISOString()
-          });
-          await db.write();
-        }
-      }
-      
-      // 🌾 5 Batches Badge - when 5 batches are logged
-      if (userBatches.length >= 5) {
-        const existing5Badge = db.data.badges.find(
-          b => b.userId === req.user.id && b.key === 'batch-veteran'
-        );
-        if (!existing5Badge) {
-          db.data.badges.push({
-            id: uuidv4(),
-            userId: req.user.id,
-            key: 'batch-veteran',
-            awardedAt: new Date().toISOString()
-          });
-          await db.write();
-        }
-      }
-      
+        synced: true,
+      });
+      const newBadges = await checkBatchBadges(store, req.user.id);
       res.status(201).json({
         message: 'Batch created successfully',
         messageBn: 'ব্যাচ সফলভাবে তৈরি হয়েছে',
-        batch: newBatch
+        batch,
+        newBadges,
       });
-      
     } catch (err) {
-      console.error('Create batch error:', err);
-      res.status(500).json({ error: 'Server error' });
+      serverError(res, 'Create batch error', err);
     }
   });
-  
-  /**
-   * PUT /api/batches/:id
-   * Update a batch
-   */
-  router.put('/:id', authMiddleware, async (req, res) => {
+
+  router.put('/:id', async (req, res) => {
     try {
-      const batches = db.data.batches || [];
-      const index = batches.findIndex(b => b.id === req.params.id && b.userId === req.user.id);
-      
-      if (index === -1) {
-        return res.status(404).json({ error: 'Batch not found' });
+      const existing = await store.getBatch(req.user.id, req.params.id);
+      if (!existing) return res.status(404).json({ error: 'Batch not found', errorBn: 'ব্যাচ পাওয়া যায়নি' });
+
+      const updates = {};
+      if (req.body.estimatedWeightKg !== undefined) {
+        const weight = positiveNumber(req.body.estimatedWeightKg);
+        if (!weight) return res.status(400).json({ error: 'Weight must be a positive number' });
+        updates.estimatedWeightKg = weight;
       }
-      
-      // Update allowed fields
-      const allowedUpdates = ['estimatedWeightKg', 'storageType', 'notes', 'status'];
-      allowedUpdates.forEach(field => {
-        if (req.body[field] !== undefined) {
-          db.data.batches[index][field] = req.body[field];
-        }
-      });
-      
-      db.data.batches[index].updatedAt = new Date().toISOString();
-      await db.write();
-      
-      res.json({
-        message: 'Batch updated',
-        messageBn: 'ব্যাচ আপডেট হয়েছে',
-        batch: db.data.batches[index]
-      });
-      
+      if (req.body.storageType !== undefined) updates.storageType = String(req.body.storageType);
+      if (req.body.notes !== undefined) updates.notes = String(req.body.notes);
+      if (req.body.status !== undefined) {
+        if (!STATUSES.includes(req.body.status)) return res.status(400).json({ error: 'Invalid status' });
+        updates.status = req.body.status;
+      }
+      const batch = await store.updateBatch(req.user.id, req.params.id, updates);
+
+      // Moving a batch out of open-area storage counts as acting on a risk.
+      const newBadges = [];
+      if (existing.storageType === 'Open Area' && updates.storageType && updates.storageType !== 'Open Area') {
+        if (await store.awardBadge(req.user.id, 'risk-mitigated')) newBadges.push('risk-mitigated');
+      }
+      res.json({ message: 'Batch updated', messageBn: 'ব্যাচ আপডেট হয়েছে', batch, newBadges });
     } catch (err) {
-      console.error('Update batch error:', err);
-      res.status(500).json({ error: 'Server error' });
+      serverError(res, 'Update batch error', err);
     }
   });
-  
-  /**
-   * POST /api/batches/:id/record-loss
-   * Record a loss event for a batch
-   */
-  router.post('/:id/record-loss', authMiddleware, async (req, res) => {
+
+  router.post('/:id/record-loss', async (req, res) => {
     try {
-      const batches = db.data.batches || [];
-      const index = batches.findIndex(b => b.id === req.params.id && b.userId === req.user.id);
-      
-      if (index === -1) {
-        return res.status(404).json({ error: 'Batch not found' });
+      const batch = await store.getBatch(req.user.id, req.params.id);
+      if (!batch) return res.status(404).json({ error: 'Batch not found', errorBn: 'ব্যাচ পাওয়া যায়নি' });
+
+      const { lossWeightKg, lossDate, lossReason, notes } = req.body || {};
+      const lossWeight = positiveNumber(lossWeightKg);
+      if (!lossWeight || !lossDate) {
+        return res.status(400).json({ error: 'Loss weight and date required', errorBn: 'ক্ষতি ওজন এবং তারিখ প্রয়োজন' });
       }
-      
-      const { lossWeightKg, lossDate, lossReason, notes } = req.body;
-      
-      if (!lossWeightKg || !lossDate) {
-        return res.status(400).json({ 
-          error: 'Loss weight and date required',
-          errorBn: 'ক্ষতি ওজন এবং তারিখ প্রয়োজন'
-        });
-      }
-      
-      const lossWeight = Number(lossWeightKg);
-      const estimatedWeight = db.data.batches[index].estimatedWeightKg || 0;
-      
-      if (lossWeight > estimatedWeight) {
-        return res.status(400).json({ 
+      if ((batch.totalLossKg || 0) + lossWeight > batch.estimatedWeightKg) {
+        return res.status(400).json({
           error: 'Loss cannot exceed estimated weight',
-          errorBn: 'ক্ষতি আনুমানিক ওজনের চেয়ে বেশি হতে পারে না'
+          errorBn: 'ক্ষতি আনুমানিক ওজনের চেয়ে বেশি হতে পারে না',
         });
       }
-      
-      // Record loss event
-      const lossEvent = {
-        id: uuidv4(),
-        batchId: req.params.id,
+      const result = await store.recordLoss(req.user.id, req.params.id, {
         lossWeightKg: lossWeight,
         lossDate,
         lossReason: lossReason || 'Other',
         notes: notes || '',
-        recordedAt: new Date().toISOString()
-      };
-      
-      // Initialize lossEvents array if it doesn't exist
-      if (!db.data.lossEvents) {
-        db.data.lossEvents = [];
-      }
-      
-      db.data.lossEvents.push(lossEvent);
-      
-      // Update batch with total loss
-      if (!db.data.batches[index].totalLossKg) {
-        db.data.batches[index].totalLossKg = 0;
-      }
-      db.data.batches[index].totalLossKg += lossWeight;
-      db.data.batches[index].lastLossDate = lossDate;
-      
-      // Calculate saved weight
-      db.data.batches[index].savedWeightKg = estimatedWeight - db.data.batches[index].totalLossKg;
-      
-      // Update status to 'completed' if all weight is lost
-      if (db.data.batches[index].totalLossKg >= estimatedWeight) {
-        db.data.batches[index].status = 'completed';
-      }
-      
-      db.data.batches[index].updatedAt = new Date().toISOString();
-      
-      await db.write();
-      
-      res.json({
-        message: 'Loss recorded',
-        messageBn: 'ক্ষতি রেকর্ড করা হয়েছে',
-        lossEvent,
-        batch: db.data.batches[index]
       });
-      
+      res.json({ message: 'Loss recorded', messageBn: 'ক্ষতি রেকর্ড করা হয়েছে', ...result });
     } catch (err) {
-      console.error('Record loss error:', err);
-      res.status(500).json({ error: 'Server error' });
+      serverError(res, 'Record loss error', err);
     }
   });
-  
-  /**
-   * GET /api/batches/:id/loss-events
-   * Get loss events for a batch
-   */
-  router.get('/:id/loss-events', authMiddleware, async (req, res) => {
+
+  router.get('/:id/loss-events', async (req, res) => {
     try {
-      const batches = db.data.batches || [];
-      const batch = batches.find(b => b.id === req.params.id && b.userId === req.user.id);
-      
-      if (!batch) {
-        return res.status(404).json({ error: 'Batch not found' });
-      }
-      
-      const lossEvents = (db.data.lossEvents || []).filter(e => e.batchId === req.params.id);
-      
-      res.json({ lossEvents });
-      
+      const batch = await store.getBatch(req.user.id, req.params.id);
+      if (!batch) return res.status(404).json({ error: 'Batch not found', errorBn: 'ব্যাচ পাওয়া যায়নি' });
+      res.json({ lossEvents: await store.listLossEvents(req.params.id) });
     } catch (err) {
-      console.error('Get loss events error:', err);
-      res.status(500).json({ error: 'Server error' });
+      serverError(res, 'Get loss events error', err);
     }
   });
-  
-  /**
-   * DELETE /api/batches/:id
-   * Delete a batch
-   */
-  router.delete('/:id', authMiddleware, async (req, res) => {
+
+  router.delete('/:id', async (req, res) => {
     try {
-      const batches = db.data.batches || [];
-      const index = batches.findIndex(b => b.id === req.params.id && b.userId === req.user.id);
-      
-      if (index === -1) {
-        return res.status(404).json({ error: 'Batch not found' });
-      }
-      
-      db.data.batches.splice(index, 1);
-      await db.write();
-      
-      res.json({ 
-        message: 'Batch deleted',
-        messageBn: 'ব্যাচ মুছে ফেলা হয়েছে'
-      });
-      
+      const deleted = await store.deleteBatch(req.user.id, req.params.id);
+      if (!deleted) return res.status(404).json({ error: 'Batch not found', errorBn: 'ব্যাচ পাওয়া যায়নি' });
+      res.json({ message: 'Batch deleted', messageBn: 'ব্যাচ মুছে ফেলা হয়েছে' });
     } catch (err) {
-      console.error('Delete batch error:', err);
-      res.status(500).json({ error: 'Server error' });
+      serverError(res, 'Delete batch error', err);
     }
   });
-  
-  /**
-   * GET /api/batches/stats/loss
-   * Get loss statistics for user
-   */
-  router.get('/stats/loss', authMiddleware, async (req, res) => {
-    try {
-      const batches = db.data.batches || [];
-      const userBatches = batches.filter(b => b.userId === req.user.id);
-      const lossEvents = (db.data.lossEvents || []).filter(e => 
-        userBatches.some(b => b.id === e.batchId)
-      );
-      
-      const totalHarvested = userBatches.reduce((sum, b) => sum + (b.estimatedWeightKg || 0), 0);
-      const totalLost = userBatches.reduce((sum, b) => sum + (b.totalLossKg || 0), 0);
-      const totalSaved = totalHarvested - totalLost;
-      const successRate = totalHarvested > 0 ? ((totalSaved / totalHarvested) * 100).toFixed(1) : 100;
-      
-      res.json({
-        totalHarvested,
-        totalLost,
-        totalSaved,
-        successRate: parseFloat(successRate),
-        lossEventsCount: lossEvents.length,
-        batchesCount: userBatches.length,
-        activeBatches: userBatches.filter(b => b.status === 'active').length
-      });
-      
-    } catch (err) {
-      console.error('Get loss stats error:', err);
-      res.status(500).json({ error: 'Server error' });
-    }
-  });
-  
-  /**
-   * POST /api/sync
-   * Sync unsynced batches from client
-   */
-  router.post('/sync', authMiddleware, async (req, res) => {
-    try {
-      const { unsyncedBatches = [] } = req.body;
-      const syncedIds = [];
-      
-      for (const batch of unsyncedBatches) {
-        // Check if batch already exists
-        const existing = db.data.batches.find(b => b.id === batch.id);
-        
-        if (existing) {
-          // Update existing
-          Object.assign(existing, batch, { synced: true });
-        } else {
-          // Create new with proper userId
-          db.data.batches.push({
-            ...batch,
-            userId: req.user.id,
-            synced: true
-          });
-        }
-        syncedIds.push(batch.id);
-      }
-      
-      await db.write();
-      
-      // Award sync badge on first sync
-      if (syncedIds.length > 0) {
-        const existingBadge = db.data.badges.find(
-          b => b.userId === req.user.id && b.key === 'sync-master'
-        );
-        if (!existingBadge) {
-          db.data.badges.push({
-            id: uuidv4(),
-            userId: req.user.id,
-            key: 'sync-master',
-            awardedAt: new Date().toISOString()
-          });
-          await db.write();
-        }
-      }
-      
-      res.json({
-        message: 'Sync successful',
-        messageBn: 'সিঙ্ক সফল',
-        syncedIds
-      });
-      
-    } catch (err) {
-      console.error('Sync error:', err);
-      res.status(500).json({ error: 'Server error' });
-    }
-  });
-  
+
   return router;
 };
 
+/**
+ * POST /api/sync: saves batches created while offline.
+ * A batch id that belongs to another user is skipped, never overwritten.
+ */
+module.exports.syncHandler = function syncHandler({ store }) {
+  return async (req, res) => {
+    try {
+      const { unsyncedBatches = [] } = req.body || {};
+      if (!Array.isArray(unsyncedBatches)) return res.status(400).json({ error: 'unsyncedBatches must be a list' });
+
+      const syncedIds = [];
+      const rejectedIds = [];
+      for (const raw of unsyncedBatches.slice(0, 200)) {
+        const weight = positiveNumber(raw?.estimatedWeightKg);
+        if (!raw || !raw.id || !raw.cropType || !weight || !raw.harvestDate || !raw.division || !raw.district || !raw.storageType) {
+          if (raw?.id) rejectedIds.push(raw.id);
+          continue;
+        }
+        const batch = { id: String(raw.id) };
+        for (const field of SYNC_FIELDS) if (raw[field] !== undefined) batch[field] = raw[field];
+        batch.estimatedWeightKg = weight;
+        if (!STATUSES.includes(batch.status)) batch.status = 'active';
+        const saved = await store.upsertBatch(req.user.id, batch);
+        (saved ? syncedIds : rejectedIds).push(batch.id);
+      }
+
+      if (syncedIds.length > 0) {
+        await store.awardBadge(req.user.id, 'sync-master');
+        await checkBatchBadges(store, req.user.id);
+      }
+      res.json({ message: 'Sync successful', messageBn: 'সিঙ্ক সফল', syncedIds, rejectedIds });
+    } catch (err) {
+      serverError(res, 'Sync error', err);
+    }
+  };
+};

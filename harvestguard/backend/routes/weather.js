@@ -1,127 +1,7 @@
 // Weather routes - fetch weather data for upazilas
 const express = require('express');
 const axios = require('axios');
-const fs = require('fs');
-const path = require('path');
-
-const router = express.Router();
-
-// Default data in case files don't exist
-const defaultLocations = {
-  "divisions": [
-    {"name": "Dhaka", "nameBn": "ঢাকা", "lat": 23.8103, "lon": 90.4125, "districts": []},
-    {"name": "Chittagong", "nameBn": "চট্টগ্রাম", "lat": 22.3569, "lon": 91.7832, "districts": []},
-    {"name": "Sylhet", "nameBn": "সিলেট", "lat": 24.8949, "lon": 91.8687, "districts": []},
-    {"name": "Rajshahi", "nameBn": "রাজশাহী", "lat": 24.3745, "lon": 88.6042, "districts": []},
-    {"name": "Khulna", "nameBn": "খুলনা", "lat": 22.8456, "lon": 89.5403, "districts": []},
-    {"name": "Barisal", "nameBn": "বরিশাল", "lat": 22.7010, "lon": 90.3535, "districts": []},
-    {"name": "Rangpur", "nameBn": "রংপুর", "lat": 25.7439, "lon": 89.2752, "districts": []},
-    {"name": "Mymensingh", "nameBn": "ময়মনসিংহ", "lat": 24.7471, "lon": 90.4203, "districts": []}
-  ]
-};
-
-const defaultMockWeather = {
-  "default": {
-    "current": {"temp": 28, "humidity": 72, "description": "Partly cloudy"},
-    "forecast": [
-      {"day": 1, "date": "Today", "temp": 28, "humidity": 72, "rainProbability": 25},
-      {"day": 2, "date": "Tomorrow", "temp": 29, "humidity": 68, "rainProbability": 35},
-      {"day": 3, "date": "Day 3", "temp": 30, "humidity": 75, "rainProbability": 55},
-      {"day": 4, "date": "Day 4", "temp": 27, "humidity": 82, "rainProbability": 70},
-      {"day": 5, "date": "Day 5", "temp": 26, "humidity": 78, "rainProbability": 40}
-    ]
-  }
-};
-
-// Load data with fallback to defaults
-let mockWeather, locations;
-try {
-  const mockWeatherPath = path.join(__dirname, '../db/mockWeather.json');
-  mockWeather = fs.existsSync(mockWeatherPath) 
-    ? JSON.parse(fs.readFileSync(mockWeatherPath, 'utf8'))
-    : defaultMockWeather;
-} catch (e) {
-  console.log('Using default mock weather data');
-  mockWeather = defaultMockWeather;
-}
-
-try {
-  const locationsPath = path.join(__dirname, '../db/locations.json');
-  locations = fs.existsSync(locationsPath)
-    ? JSON.parse(fs.readFileSync(locationsPath, 'utf8'))
-    : defaultLocations;
-} catch (e) {
-  console.log('Using default locations data');
-  locations = defaultLocations;
-}
-
-/**
- * Find coordinates by name - searches divisions, districts, and upazilas
- */
-function findLocationCoords(locationName) {
-  // Hardcoded coordinates for all 8 divisions (always available, no file dependency)
-  const divisionCoords = {
-    'Dhaka': { lat: 23.8103, lon: 90.4125 },
-    'ঢাকা': { lat: 23.8103, lon: 90.4125 },
-    'Chittagong': { lat: 22.3569, lon: 91.7832 },
-    'চট্টগ্রাম': { lat: 22.3569, lon: 91.7832 },
-    'Rajshahi': { lat: 24.3745, lon: 88.6042 },
-    'রাজশাহী': { lat: 24.3745, lon: 88.6042 },
-    'Khulna': { lat: 22.8456, lon: 89.5403 },
-    'খুলনা': { lat: 22.8456, lon: 89.5403 },
-    'Sylhet': { lat: 24.8949, lon: 91.8687 },
-    'সিলেট': { lat: 24.8949, lon: 91.8687 },
-    'Barisal': { lat: 22.7010, lon: 90.3535 },
-    'বরিশাল': { lat: 22.7010, lon: 90.3535 },
-    'Rangpur': { lat: 25.7439, lon: 89.2752 },
-    'রংপুর': { lat: 25.7439, lon: 89.2752 },
-    'Mymensingh': { lat: 24.7471, lon: 90.4203 },
-    'ময়মনসিংহ': { lat: 24.7471, lon: 90.4203 }
-  };
-  
-  // Check if it's a division name first (most common case)
-  if (divisionCoords[locationName]) {
-    return divisionCoords[locationName];
-  }
-  
-  // Try to find in locations.json for districts/upazilas (if file exists)
-  try {
-    const locationsPath = path.join(__dirname, '../db/locations.json');
-    if (fs.existsSync(locationsPath)) {
-      const locations = JSON.parse(fs.readFileSync(locationsPath, 'utf8'));
-      const searchName = locationName.toLowerCase();
-      
-      // Search through divisions, districts, and upazilas
-      for (const division of locations.divisions || []) {
-        // Check districts
-        for (const district of division.districts || []) {
-          if (district.name?.toLowerCase() === searchName || district.nameBn === locationName) {
-            // Use first upazila's coords for district
-            if (district.upazilas && district.upazilas.length > 0) {
-              return { lat: district.upazilas[0].lat, lon: district.upazilas[0].lon };
-            }
-            // Or use district coords if available
-            if (district.lat && district.lon) {
-              return { lat: district.lat, lon: district.lon };
-            }
-          }
-          
-          // Check upazilas
-          for (const upazila of district.upazilas || []) {
-            if (upazila.name?.toLowerCase() === searchName || upazila.nameBn === locationName) {
-              return { lat: upazila.lat, lon: upazila.lon };
-            }
-          }
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('Could not load locations.json:', err.message);
-  }
-  
-  // Fallback: Use Dhaka coordinates (always works)
-  return divisionCoords['Dhaka'];
-}
+const { locations, mockWeather, findLocationCoords } = require('../data/locations');
 
 /**
  * Generate Bangla weather advisories based on conditions
@@ -184,7 +64,8 @@ function generateAdvisories(forecast, language = 'bn') {
   return advisories;
 }
 
-module.exports = function(db) {
+module.exports = function weatherRoutes({ config }) {
+  const router = express.Router();
   
   /**
    * GET /api/weather
@@ -203,7 +84,7 @@ module.exports = function(db) {
       }
       
       const coords = findLocationCoords(upazila);
-      const apiKey = process.env.OPENWEATHER_API_KEY;
+      const apiKey = config.openWeatherApiKey;
       
       // If we have a valid API key and coordinates, fetch real data
       if (apiKey && apiKey !== 'demo' && coords) {
@@ -293,7 +174,7 @@ module.exports = function(db) {
       }
       
       // Fallback to mock data
-      const weatherData = mockWeather.default;
+      const weatherData = mockWeather;
       const advisories = generateAdvisories(weatherData.forecast, lang);
       
       res.json({
@@ -326,3 +207,5 @@ module.exports = function(db) {
   return router;
 };
 
+
+module.exports.generateAdvisories = generateAdvisories;

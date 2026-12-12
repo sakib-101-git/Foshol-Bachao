@@ -1,13 +1,11 @@
 import { useState, useRef, useEffect } from 'react';
-import { getLanguage, getBatches } from '../utils/localSync';
-import { weather } from '../utils/api';
 
 /**
  * B4: Bangla Voice/Touchless Interface
  * Voice recognition with chat interface
  */
 
-const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:3002/api';
+import { API_BASE, authHeaders, errorFromResponse, handleUnauthorized } from '../utils/api';
 
 function VoiceChat({ lang = 'bn', onClose }) {
   const [isRecording, setIsRecording] = useState(false);
@@ -24,7 +22,6 @@ function VoiceChat({ lang = 'bn', onClose }) {
   const recognitionRef = useRef(null);
   const streamRef = useRef(null);
   
-  const batches = getBatches();
   
   // Initialize Web Speech API
   useEffect(() => {
@@ -224,14 +221,12 @@ function VoiceChat({ lang = 'bn', onClose }) {
     try {
       const response = await fetch(`${API_BASE}/voice/chat/stream`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('harvestguard_token') || 'demo-token-auto-login'}`
-        },
-        body: JSON.stringify({ text, lang, batches })
+        headers: authHeaders({ 'Content-Type': 'application/json' }),
+        body: JSON.stringify({ text, lang })
       });
 
-      if (!response.ok) throw new Error('Stream failed');
+      if (response.status === 401) handleUnauthorized();
+      if (!response.ok) throw await errorFromResponse(response, lang);
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -247,16 +242,19 @@ function VoiceChat({ lang = 'bn', onClose }) {
 
         for (const line of lines) {
           if (!line.startsWith('data: ')) continue;
+          let json;
           try {
-            const json = JSON.parse(line.slice(6));
-            if (json.chunk) {
-              fullText += json.chunk;
-              setMessages(prev => prev.map(m =>
-                m.id === botId ? { ...m, text: fullText } : m
-              ));
-            }
-            if (json.error) throw new Error(json.error);
-          } catch (_) {}
+            json = JSON.parse(line.slice(6));
+          } catch {
+            continue; // ignore a malformed line
+          }
+          if (json.error) throw new Error(json.error);
+          if (json.chunk) {
+            fullText += json.chunk;
+            setMessages(prev => prev.map(m =>
+              m.id === botId ? { ...m, text: fullText } : m
+            ));
+          }
         }
       }
 
@@ -264,7 +262,7 @@ function VoiceChat({ lang = 'bn', onClose }) {
     } catch (err) {
       console.error('Stream error:', err);
       setMessages(prev => prev.filter(m => m.id !== botId));
-      setError(lang === 'bn' ? 'চ্যাট ব্যর্থ হয়েছে। আবার চেষ্টা করুন।' : 'Chat failed. Please try again.');
+      setError(err.message || (lang === 'bn' ? 'চ্যাট ব্যর্থ হয়েছে। আবার চেষ্টা করুন।' : 'Chat failed. Please try again.'));
     } finally {
       setIsProcessing(false);
     }
@@ -303,15 +301,12 @@ function VoiceChat({ lang = 'bn', onClose }) {
       
       const response = await fetch(`${API_BASE}/voice/process`, {
         method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${localStorage.getItem('harvestguard_token') || 'demo-token-auto-login'}`
-        },
+        headers: authHeaders(),
         body: formData
       });
-      
-      if (!response.ok) {
-        throw new Error('Voice processing failed');
-      }
+
+      if (response.status === 401) handleUnauthorized();
+      if (!response.ok) throw await errorFromResponse(response, lang);
       
       const data = await response.json();
       

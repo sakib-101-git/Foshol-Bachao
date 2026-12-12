@@ -1,6 +1,5 @@
 import { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { getToken, getLanguage, saveLanguage, getBatches } from '../utils/localSync';
+import { getLanguage, saveLanguage, getBatches } from '../utils/localSync';
 import { translations } from '../utils/translations';
 import { weather } from '../utils/api';
 import Sidebar from '../components/Sidebar';
@@ -103,7 +102,6 @@ function RiskPrediction() {
   const [riskAnalysis, setRiskAnalysis] = useState(null);
   const [weatherData, setWeatherData] = useState(null);
   const [loadingWeather, setLoadingWeather] = useState(false);
-  const navigate = useNavigate();
   
   useEffect(() => {
     setBatches(getBatches());

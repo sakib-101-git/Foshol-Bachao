@@ -25,7 +25,19 @@ export function clearToken() {
 }
 
 // User management
+
+/**
+ * Saves the user after a login. When a different farmer logs in on the same
+ * device, the previous farmer's cached and unsynced batches are cleared so
+ * they are never uploaded into the wrong account.
+ */
 export function saveUser(user) {
+  const previous = getUser();
+  if (previous && user && previous.id && previous.id !== user.id) {
+    localStorage.removeItem(STORAGE_KEYS.BATCHES);
+    localStorage.removeItem(STORAGE_KEYS.UNSYNCED);
+    localStorage.removeItem(STORAGE_KEYS.LAST_SYNC);
+  }
   localStorage.setItem(STORAGE_KEYS.USER, JSON.stringify(user));
 }
 

@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { API_BASE } from '../utils/api';
+import { community } from '../utils/api';
 import { getBatches } from '../utils/localSync';
 import { MapContainer, TileLayer, Marker, Popup, useMap } from 'react-leaflet';
 import L from 'leaflet';
@@ -101,8 +101,7 @@ function RiskMap({ division = 'Dhaka', lang = 'bn' }) {
   useEffect(() => {
     let mounted = true;
     setLoading(true);
-    fetch(`${API_BASE}/users/active`)
-      .then(r => r.json())
+    community.activeFarmers()
       .then(data => {
         if (!mounted) return;
         const users = (data?.users || []).filter(u => u.division || u.district);

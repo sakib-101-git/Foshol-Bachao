@@ -1,48 +1,35 @@
-// JWT token utility
+// JWT helpers and the auth middleware used by every protected route.
 const jwt = require('jsonwebtoken');
 
-// Default secret (should be overridden by environment variable)
-const SECRET = process.env.JWT_SECRET || 'harvestguard-demo-secret-2025';
-const EXPIRES_IN = process.env.JWT_EXPIRES_IN || '7d';
-
-/**
- * Generate JWT token for user
- * @param {object} user - User object (id, email)
- * @returns {string} - JWT token
- */
-function generateToken(user) {
-  return jwt.sign(
-    { id: user.id, email: user.email },
-    SECRET,
-    { expiresIn: EXPIRES_IN }
-  );
-}
-
-/**
- * Verify JWT token
- * @param {string} token - JWT token
- * @returns {object|null} - Decoded payload or null if invalid
- */
-function verifyToken(token) {
-  try {
-    return jwt.verify(token, SECRET);
-  } catch (err) {
-    return null;
+function createAuth({ jwtSecret, jwtExpiresIn = '7d' }) {
+  function generateToken(user) {
+    return jwt.sign({ id: user.id, email: user.email }, jwtSecret, { expiresIn: jwtExpiresIn });
   }
+
+  function verifyToken(token) {
+    try {
+      return jwt.verify(token, jwtSecret);
+    } catch {
+      return null;
+    }
+  }
+
+  // Rejects requests without a valid "Authorization: Bearer <jwt>" header.
+  function authMiddleware(req, res, next) {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+    const payload = token ? verifyToken(token) : null;
+    if (!payload || !payload.id) {
+      return res.status(401).json({
+        error: 'Please log in again',
+        errorBn: 'অনুগ্রহ করে আবার লগইন করুন',
+      });
+    }
+    req.user = { id: payload.id, email: payload.email };
+    next();
+  }
+
+  return { generateToken, verifyToken, authMiddleware };
 }
 
-/**
- * Express middleware to authenticate requests
- * DISABLED: No authentication required - auto-login as demo user
- */
-function authMiddleware(req, res, next) {
-  // Auto-set demo user for all requests
-  req.user = {
-    id: 'demo-farmer-001',
-    email: 'demo@harvestguard.com'
-  };
-  next();
-}
-
-module.exports = { generateToken, verifyToken, authMiddleware };
-
+module.exports = { createAuth };

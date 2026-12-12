@@ -536,82 +536,6 @@ export function exportBatchHistoryPDF(batches, lang = 'en', farmerName = 'Farmer
 }
 
 /**
- * Helper function to add page header
- */
-function addPageHeader(doc, pageWidth, titleEn, titleBn, lang) {
-  doc.setFillColor(26, 61, 26);
-  doc.rect(0, 0, pageWidth, 35, 'F');
-  doc.setTextColor(255, 255, 255);
-  doc.setFontSize(20);
-  doc.setFont('helvetica', 'bold');
-  doc.text(titleEn, pageWidth / 2, 20, { align: 'center' });
-  if (lang === 'bn') {
-    doc.setFontSize(12);
-    doc.text(titleBn, pageWidth / 2, 28, { align: 'center' });
-  }
-  doc.setFillColor(201, 162, 39);
-  doc.rect(0, 35, pageWidth, 3, 'F');
-}
-
-/**
- * Helper function to add Bangla-safe text using HTML rendering
- * jsPDF's html() method properly supports Unicode fonts
- */
-async function addTextAsHTML(doc, htmlContent, x, y, options = {}) {
-  try {
-    await doc.html(htmlContent, {
-      x: x || 15,
-      y: y || 15,
-      width: options.width || doc.internal.pageSize.getWidth() - 30,
-      windowWidth: options.width || doc.internal.pageSize.getWidth() - 30,
-      html2canvas: {
-        scale: 0.264583, // Convert pixels to mm (1mm = 3.779527559 pixels)
-        useCORS: true,
-        letterRendering: true
-      },
-      callback: function(doc) {
-        // Callback after HTML is rendered
-      }
-    });
-  } catch (err) {
-    console.error('HTML rendering error:', err);
-  }
-}
-
-/**
- * Create HTML element with Bangla font support for PDF
- */
-function createBanglaHTML(text, fontSize = 12, fontWeight = 'normal', color = '#000000', fontFamily = "'Hind Siliguri', 'Inter', sans-serif") {
-  return `<div style="font-family: ${fontFamily}; font-size: ${fontSize}pt; font-weight: ${fontWeight}; color: ${color};">${text}</div>`;
-}
-
-/**
- * Helper function to add Bangla text using simple text method
- * Note: jsPDF doesn't natively support Bangla, but we can still try
- */
-function addText(doc, text, x, y, options = {}) {
-  try {
-    // Use html() method for better Unicode support
-    if (typeof text === 'string' && /[\u0980-\u09FF]/.test(text)) {
-      // Contains Bangla characters - use HTML rendering
-      const htmlContent = createBanglaHTML(text, options.fontSize || 10, options.fontWeight || 'normal', options.color || '#000000');
-      // For now, fallback to text method but we'll improve this
-      doc.text(text, x, y, options);
-    } else {
-      doc.text(text, x, y, options);
-    }
-  } catch (err) {
-    console.error('Text rendering error:', err);
-    // Fallback
-    try {
-      doc.text(String(text).replace(/[^\x00-\x7F]/g, ''), x, y, options);
-    } catch (e) {
-      // Last resort
-    }
-  }
-}
-
-/**
  * Comprehensive PDF Export - Combines Batch Report, Risk Analysis, and History
  * @param {Array} batches - All batches
  * @param {string} lang - Language ('bn' or 'en')
@@ -628,7 +552,7 @@ export async function exportComprehensivePDF(batches, lang = 'en', farmerName = 
         const weather = await getWeatherFn(batch);
         const risk = calculateRiskFn(batch, weather);
         batchRisks.push({ batch, risk, weather });
-      } catch (err) {
+      } catch {
         const risk = calculateRiskFn(batch, null);
         batchRisks.push({ batch, risk, weather: null });
       }

@@ -23,7 +23,7 @@ const ALL_DIVISIONS = [
 function LocalRiskMap() {
   const [lang, setLang] = useState(getLanguage());
   const [selectedDivision, setSelectedDivision] = useState('Dhaka');
-  const [batches, setBatches] = useState([]);
+  const [, setBatches] = useState([]);
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   
   useEffect(() => {

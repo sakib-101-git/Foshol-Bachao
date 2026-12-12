@@ -10,7 +10,7 @@ import './Landing.css';
  */
 function Landing() {
   const [lang, setLang] = useState(getLanguage());
-  const [currentSection, setCurrentSection] = useState(0);
+  const [, setCurrentSection] = useState(0);
   const [isVisible, setIsVisible] = useState({});
   const [sdgExpanded, setSdgExpanded] = useState(false);
   const sectionsRef = useRef([]);

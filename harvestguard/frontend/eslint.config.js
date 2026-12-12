@@ -24,6 +24,11 @@ export default defineConfig([
     },
     rules: {
       'no-unused-vars': ['error', { varsIgnorePattern: '^[A-Z_]' }],
+      // React Compiler style checks from eslint-plugin-react-hooks v7. The existing
+      // pages load from localStorage inside effects, which works but trips these
+      // rules; keep them visible as warnings until those pages are refactored.
+      'react-hooks/set-state-in-effect': 'warn',
+      'react-hooks/immutability': 'warn',
     },
   },
 ])

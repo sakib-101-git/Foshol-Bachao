@@ -1,267 +1,199 @@
-// Crop Scanner - Kindwise Plant.id health assessment
+/**
+ * A5: Crop health scanner.
+ *
+ * 1. Hugging Face plant disease model, run inside the backend (free, no key).
+ * 2. Gemini Vision when the crop is one the model was not trained on
+ *    (rice, jute, wheat...) or the model is unsure.
+ * 3. Kindwise Plant.id, only if KINDWISE_API_KEY_PLANT is set (optional, paid).
+ */
 const express = require('express');
 const axios = require('axios');
-const { authMiddleware } = require('../utils/jwt');
+const { inlineData } = require('../services/gemini');
+const { cropKnownToModel } = require('../services/plantClassifier');
+const diseases = require('../data/diseases');
 
 const PLANT_ID_API_URL = 'https://plant.id/api/v3/health_assessment';
+const MIN_HF_CONFIDENCE = 0.5;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
-// Bangla disease name mapping (keyword → Bangla)
-const DISEASE_BN_MAP = {
-  'late blight':          'লেট ব্লাইট',
-  'early blight':         'আর্লি ব্লাইট',
-  'bacterial spot':       'ব্যাকটেরিয়াল স্পট',
-  'bacterial blight':     'ব্যাকটেরিয়াল ব্লাইট',
-  'leaf mold':            'পাতায় ছাঁচ',
-  'leaf spot':            'পাতার দাগ',
-  'leaf blight':          'পাতার ব্লাইট',
-  'septoria':             'সেপ্টোরিয়া পাতার দাগ',
-  'spider mite':          'মাকড়সা মাইট',
-  'target spot':          'টার্গেট স্পট',
-  'yellow leaf curl':     'হলুদ পাতা কুঁকড়ানো ভাইরাস',
-  'mosaic':               'মোজাইক ভাইরাস',
-  'powdery mildew':       'গুঁড়া মিলডিউ',
-  'downy mildew':         'ডাউনি মিলডিউ',
-  'black rot':            'কালো পচন',
-  'grey mold':            'ধূসর ছাঁচ',
-  'gray mold':            'ধূসর ছাঁচ',
-  'botrytis':             'বোট্রাইটিস',
-  'anthracnose':          'এনথ্রাকনোজ',
-  'rust':                 'মরিচা রোগ',
-  'wilt':                 'ঢলে পড়া রোগ',
-  'crown rot':            'গোড়া পচন',
-  'root rot':             'শিকড় পচন',
-  'stem rot':             'কাণ্ড পচন',
-  'fruit rot':            'ফল পচন',
-  'scab':                 'স্ক্যাব রোগ',
-  'greening':             'গ্রিনিং রোগ',
-  'fire blight':          'ফায়ার ব্লাইট',
-  'canker':               'ক্যাংকার',
-  'chlorosis':            'ক্লোরোসিস',
-  'deficiency':           'পুষ্টির অভাব',
-  'nutrient':             'পুষ্টির অভাব',
-  'sunburn':              'রোদে পোড়া',
-  'frost':                'শীতে ক্ষতি',
-  'drought':              'খরা ক্ষতি',
-  'overwatering':         'অতিরিক্ত সেচ ক্ষতি',
+const GEMINI_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    isPlant: { type: 'BOOLEAN' },
+    status: { type: 'STRING', enum: ['healthy', 'warning', 'diseased'] },
+    diseaseName: { type: 'STRING' },
+    diseaseNameBn: { type: 'STRING' },
+    confidence: { type: 'INTEGER' },
+    severity: { type: 'STRING', enum: ['None', 'Low', 'Medium', 'High'] },
+    descriptionEn: { type: 'STRING' },
+    descriptionBn: { type: 'STRING' },
+    immediateEn: { type: 'ARRAY', items: { type: 'STRING' } },
+    preventiveEn: { type: 'ARRAY', items: { type: 'STRING' } },
+    immediateBn: { type: 'ARRAY', items: { type: 'STRING' } },
+    preventiveBn: { type: 'ARRAY', items: { type: 'STRING' } },
+  },
+  required: ['isPlant', 'status', 'diseaseName', 'diseaseNameBn', 'confidence', 'severity',
+    'descriptionEn', 'descriptionBn', 'immediateEn', 'preventiveEn', 'immediateBn', 'preventiveBn'],
 };
 
-function getDiseaseBn(diseaseName) {
-  if (!diseaseName) return 'অজানা রোগ';
-  const lower = diseaseName.toLowerCase();
-  for (const [key, val] of Object.entries(DISEASE_BN_MAP)) {
-    if (lower.includes(key)) return val;
-  }
-  return diseaseName; // fallback to English name
+const SEVERITY_BN = { None: 'নেই', Low: 'কম', Medium: 'মাঝারি', High: 'উচ্চ' };
+
+function geminiPrompt(cropType) {
+  return `You are a plant pathologist helping smallholder farmers in Bangladesh.
+Look at the photo of a crop${cropType && cropType !== 'Unknown' ? ` (the farmer says it is: ${cropType})` : ''}.
+Identify the most likely disease or say it is healthy. Give practical treatment that farmers in Bangladesh can get.
+Write the *Bn fields in simple Bangla. Keep each list to at most 3 short items. confidence is 0-100.
+If the photo is not a plant, set isPlant to false and status to "warning".`;
 }
 
-function getSeverity(probability, diseaseName) {
-  const name = (diseaseName || '').toLowerCase();
-  const highRiskTerms = ['blight', 'mosaic', 'virus', 'wilt', 'rot', 'greening', 'fire', 'curl'];
-  const isHighRisk = highRiskTerms.some(k => name.includes(k));
-
-  if (probability >= 0.6 && isHighRisk) return { severity: 'High',   severityBn: 'উচ্চ' };
-  if (probability >= 0.35 || isHighRisk) return { severity: 'Medium', severityBn: 'মাঝারি' };
-  return                                         { severity: 'Low',    severityBn: 'কম' };
+function decodeImage(image) {
+  const base64 = image.includes(',') ? image.split(',')[1] : image;
+  const buffer = Buffer.from(base64, 'base64');
+  return buffer;
 }
 
-function getStatus(isHealthy, probability) {
-  if (isHealthy) return 'healthy';
-  if (probability >= 0.5) return 'diseased';
-  return 'warning';
-}
-
-function getBanglaTreatment(diseaseName) {
-  const name = (diseaseName || '').toLowerCase();
-
-  if (name.includes('virus') || name.includes('mosaic') || name.includes('curl') || name.includes('yellow leaf')) {
-    return {
-      immediateBn: ['আক্রান্ত গাছ উপড়ে ধ্বংস করুন', 'বাহক পোকা (এফিড/সাদামাছি) নিয়ন্ত্রণ করুন', 'হাত ও যন্ত্রপাতি জীবাণুমুক্ত করুন'],
-      preventiveBn: ['ভাইরাস-প্রতিরোধী জাত ব্যবহার করুন', 'রোগমুক্ত বীজ ব্যবহার করুন', 'জাল দিয়ে চারা ঢেকে রাখুন']
-    };
-  }
-  if (name.includes('bacterial') || name.includes('canker') || name.includes('fire blight')) {
-    return {
-      immediateBn: ['কপার-ভিত্তিক ব্যাকটেরিসাইড স্প্রে করুন', 'আক্রান্ত অংশ কেটে নষ্ট করুন', 'যন্ত্রপাতি ব্লিচ দিয়ে জীবাণুমুক্ত করুন'],
-      preventiveBn: ['রোগমুক্ত বীজ ব্যবহার করুন', 'ফসল আবর্তন করুন', 'সঠিক দূরত্বে রোপণ করুন']
-    };
-  }
-  if (name.includes('blight') || name.includes('rot') || name.includes('wilt')) {
-    return {
-      immediateBn: ['ম্যানকোজেব বা মেটালাক্সিল স্প্রে করুন', 'আক্রান্ত অংশ কেটে নষ্ট করুন', 'পানি নিষ্কাশন নিশ্চিত করুন'],
-      preventiveBn: ['রোগ-প্রতিরোধী জাত ব্যবহার করুন', 'বীজ শোধন করুন', 'ফসল আবর্তন করুন']
-    };
-  }
-  if (name.includes('mildew') || name.includes('mold') || name.includes('rust') || name.includes('spot') || name.includes('scab') || name.includes('anthracnose')) {
-    return {
-      immediateBn: ['ছত্রাকনাশক স্প্রে করুন', 'আক্রান্ত পাতা ও অংশ সরান', 'বায়ু চলাচল উন্নত করুন'],
-      preventiveBn: ['উপর থেকে সেচ এড়িয়ে চলুন', 'অতিরিক্ত নাইট্রোজেন সার এড়িয়ে চলুন', 'ফসল আবর্তন করুন']
-    };
-  }
-  if (name.includes('deficiency') || name.includes('nutrient') || name.includes('chlorosis')) {
-    return {
-      immediateBn: ['মাটি পরীক্ষা করুন', 'নির্দিষ্ট পুষ্টি সার প্রয়োগ করুন', 'পিএইচ মান সমন্বয় করুন'],
-      preventiveBn: ['সুষম সার ব্যবহার করুন', 'নিয়মিত মাটি পরীক্ষা করুন', 'জৈব সার ব্যবহার করুন']
-    };
-  }
-  // default
-  return {
-    immediateBn: ['স্থানীয় কৃষি কর্মকর্তার পরামর্শ নিন', 'আক্রান্ত অংশ সরিয়ে ফেলুন', 'উপযুক্ত কীটনাশক প্রয়োগ করুন'],
-    preventiveBn: ['নিয়মিত ক্ষেত পর্যবেক্ষণ করুন', 'রোগ-প্রতিরোধী জাত ব্যবহার করুন', 'সুষম সার ও সেচ ব্যবস্থাপনা নিশ্চিত করুন']
-  };
-}
-
-module.exports = function(db) {
+module.exports = function scannerRoutes({ auth, ai, config }) {
   const router = express.Router();
+  const { plantClassifier, gemini } = ai;
 
   router.get('/health', (req, res) => {
     res.json({
       status: 'ok',
-      model: 'plant.id',
-      hasApiKey: !!process.env.KINDWISE_API_KEY_PLANT,
-      message: 'Scanner ready (Kindwise Plant.id)'
+      providers: {
+        huggingface: plantClassifier.enabled ? plantClassifier.model : null,
+        gemini: gemini.configured ? gemini.model : null,
+        plantId: Boolean(config.kindwise.plantKey),
+      },
     });
   });
 
-  router.get('/test', (req, res) => {
-    res.json({ message: 'Scanner router is working' });
-  });
+  async function viaHuggingFace(buffer) {
+    const predictions = await plantClassifier.classify(buffer, { topk: 5 });
+    return { predictions, result: diseases.resultFromLabel(predictions) };
+  }
 
-  router.post('/analyze', authMiddleware, async (req, res) => {
-    try {
-      if (!req.body || !req.body.image) {
-        return res.status(400).json({ error: 'Image data required' });
-      }
-
-      const apiKey = process.env.KINDWISE_API_KEY_PLANT;
-      if (!apiKey) {
-        return res.status(500).json({ error: 'KINDWISE_API_KEY_PLANT not configured' });
-      }
-
-      // Strip data URL prefix
-      let imageData = req.body.image;
-      if (imageData.includes(',')) imageData = imageData.split(',')[1];
-
-      console.log('Sending image to Plant.id health assessment API, size:', imageData.length);
-
-      const response = await axios.post(
-        `${PLANT_ID_API_URL}?details=common_names,description,treatment&disease_model=full`,
-        { images: [imageData] },
-        {
-          headers: {
-            'Api-Key': apiKey,
-            'Content-Type': 'application/json'
-          },
-          timeout: 30000
-        }
-      );
-
-      const data = response.data;
-      console.log('Plant.id response status:', data.status);
-
-      if (data.status !== 'COMPLETED') {
-        return res.status(500).json({ error: 'Plant.id analysis not completed', details: data.status });
-      }
-
-      const isHealthyBinary = data.result?.is_healthy?.binary === true;
-      const isHealthyProb = data.result?.is_healthy?.probability || 0;
-      const suggestions = data.result?.disease?.suggestions || [];
-
-      console.log(`is_healthy: ${isHealthyBinary} (${(isHealthyProb * 100).toFixed(0)}%), diseases found: ${suggestions.length}`);
-
-      // Plant is healthy
-      if (isHealthyBinary || suggestions.length === 0 || (suggestions[0]?.probability || 0) < 0.1) {
-        return res.json({
-          roboflowResult: {
-            status: 'healthy',
-            diseaseName: 'No Disease Detected',
-            diseaseNameBn: 'কোনো রোগ সনাক্ত হয়নি',
-            severity: 'None',
-            severityBn: 'নেই',
-            confidence: Math.round(isHealthyProb * 100),
-            descriptionEn: 'The plant appears healthy. No significant disease symptoms detected.',
-            description: 'গাছটি সুস্থ দেখাচ্ছে। কোনো উল্লেখযোগ্য রোগের লক্ষণ পাওয়া যায়নি।',
-            treatmentPlan: {
-              immediateEn: ['Continue regular care and maintenance', 'Maintain proper irrigation schedule'],
-              preventiveEn: ['Monitor plants regularly for early disease signs', 'Use balanced fertilizer'],
-              immediateBn: ['নিয়মিত পরিচর্যা চালিয়ে যান', 'সঠিক সেচ দিন'],
-              preventiveBn: ['নিয়মিত পর্যবেক্ষণ করুন', 'সুষম সার ব্যবহার করুন']
-            },
-            allPredictions: []
-          }
-        });
-      }
-
-      // Pick top disease
-      const top = suggestions[0];
-      const diseaseName = top.name || 'Unknown Disease';
-      const probability = top.probability || 0;
-      const confidence = Math.round(probability * 100);
-      const commonNames = top.details?.common_names || [];
-      const apiDescription = top.details?.description || '';
-      const apiTreatment = top.details?.treatment || {};
-
-      console.log(`Top disease: ${diseaseName} (${confidence}%)`);
-
-      // English treatment from API (biological + chemical as immediate; prevention as preventive)
-      const immediateEn = [
-        ...(apiTreatment.biological || []),
-        ...(apiTreatment.chemical || [])
-      ].slice(0, 4);
-
-      const preventiveEn = (apiTreatment.prevention || []).slice(0, 3);
-
-      // Fallback English if API didn't return treatment details
-      const finalImmediateEn = immediateEn.length > 0
-        ? immediateEn
-        : ['Remove and destroy infected plant parts', 'Apply appropriate fungicide or bactericide', 'Improve field drainage and air circulation'];
-
-      const finalPreventiveEn = preventiveEn.length > 0
-        ? preventiveEn
-        : ['Use disease-resistant varieties', 'Practice crop rotation', 'Use disease-free seeds'];
-
-      const diseaseNameBn = getDiseaseBn(diseaseName);
-      const { severity, severityBn } = getSeverity(probability, diseaseName);
-      const status = getStatus(false, probability);
-      const banglaTreatment = getBanglaTreatment(diseaseName);
-
-      const displayName = commonNames.length > 0 ? commonNames[0] : diseaseName;
-
-      res.json({
-        roboflowResult: {
-          status,
-          diseaseName: displayName,
-          diseaseNameBn,
-          severity,
-          severityBn,
-          confidence,
-          descriptionEn: apiDescription
-            ? apiDescription.slice(0, 300)
-            : `${displayName} detected. ${severity === 'High' ? 'Immediate action required.' : 'Monitor carefully and apply treatment.'}`,
-          description: `ছবিতে ${diseaseNameBn} সনাক্ত হয়েছে। ${severity === 'High' ? 'দ্রুত ব্যবস্থা নেওয়া প্রয়োজন।' : 'সতর্কতার সাথে পর্যবেক্ষণ করুন।'}`,
-          treatmentPlan: {
-            immediateEn: finalImmediateEn,
-            preventiveEn: finalPreventiveEn,
-            immediateBn: banglaTreatment.immediateBn,
-            preventiveBn: banglaTreatment.preventiveBn
-          },
-          allPredictions: suggestions.slice(0, 5).map(s => ({
-            class: s.name,
-            confidence: Math.round((s.probability || 0) * 100)
-          }))
-        }
-      });
-
-    } catch (err) {
-      console.error('Plant.id scanner error:', err.response?.data || err.message);
-      const status = err.response?.status;
-      if (status === 401 || status === 403) {
-        return res.status(401).json({ error: 'Invalid Plant.id API key — get one free at plant.id' });
-      }
-      if (status === 429) {
-        return res.status(429).json({ error: 'Plant.id daily limit reached. Try again tomorrow.' });
-      }
-      res.status(500).json({ error: 'Disease detection failed', details: err.response?.data?.message || err.message });
+  async function viaGemini(image, cropType) {
+    const g = await gemini.generateJson([{ text: geminiPrompt(cropType) }, inlineData(image)], GEMINI_SCHEMA);
+    if (g.isPlant === false) {
+      return {
+        status: 'warning',
+        diseaseName: 'Not a plant photo',
+        diseaseNameBn: 'ছবিতে গাছ পাওয়া যায়নি',
+        severity: 'None',
+        severityBn: 'নেই',
+        confidence: 0,
+        descriptionEn: 'Please take a clear, close photo of the affected leaf or plant.',
+        description: 'আক্রান্ত পাতা বা গাছের কাছ থেকে একটি পরিষ্কার ছবি তুলুন।',
+        treatmentPlan: { immediateEn: [], preventiveEn: [], immediateBn: [], preventiveBn: [] },
+        allPredictions: [],
+      };
     }
+    const severity = g.status === 'healthy' ? 'None' : g.severity || 'Low';
+    return {
+      status: g.status,
+      diseaseName: g.diseaseName,
+      diseaseNameBn: g.diseaseNameBn,
+      severity,
+      severityBn: SEVERITY_BN[severity] || 'কম',
+      confidence: Math.max(0, Math.min(100, Math.round(g.confidence || 0))),
+      descriptionEn: g.descriptionEn,
+      description: g.descriptionBn,
+      treatmentPlan: {
+        immediateEn: (g.immediateEn || []).slice(0, 4),
+        preventiveEn: (g.preventiveEn || []).slice(0, 3),
+        immediateBn: (g.immediateBn || []).slice(0, 4),
+        preventiveBn: (g.preventiveBn || []).slice(0, 3),
+      },
+      allPredictions: [],
+    };
+  }
+
+  async function viaPlantId(image) {
+    const base64 = image.includes(',') ? image.split(',')[1] : image;
+    const { data } = await axios.post(
+      `${PLANT_ID_API_URL}?details=common_names,description,treatment&disease_model=full`,
+      { images: [base64] },
+      { headers: { 'Api-Key': config.kindwise.plantKey }, timeout: 30000 }
+    );
+    const suggestions = data.result?.disease?.suggestions || [];
+    if (data.result?.is_healthy?.binary || suggestions.length === 0) {
+      return diseases.resultFromLabel([{ label: 'Healthy Plant', score: data.result?.is_healthy?.probability || 0.9 }]);
+    }
+    return diseases.resultFromLabel(
+      suggestions.map((s) => ({ label: s.details?.common_names?.[0] || s.name, score: s.probability || 0 }))
+    );
+  }
+
+  router.post('/analyze', auth.authMiddleware, async (req, res) => {
+    const { image, cropType } = req.body || {};
+    if (!image || typeof image !== 'string') {
+      return res.status(400).json({ error: 'Image data required', errorBn: 'ছবি প্রয়োজন' });
+    }
+    const buffer = decodeImage(image);
+    if (buffer.length === 0) {
+      return res.status(400).json({ error: 'Image could not be read', errorBn: 'ছবিটি পড়া যায়নি' });
+    }
+    if (buffer.length > MAX_IMAGE_BYTES) {
+      return res.status(413).json({ error: 'Image is too large (max 8 MB)', errorBn: 'ছবিটি অনেক বড় (সর্বোচ্চ ৮ MB)' });
+    }
+
+    const errors = [];
+    let hf = null;
+
+    // 1. Hugging Face model, for crops it knows
+    if (plantClassifier.enabled && cropKnownToModel(cropType)) {
+      try {
+        hf = await viaHuggingFace(buffer);
+        if (hf.predictions[0].score >= MIN_HF_CONFIDENCE || !gemini.configured) {
+          return res.json({
+            scanResult: { ...hf.result, source: 'huggingface', model: plantClassifier.model,
+              lowConfidence: hf.predictions[0].score < MIN_HF_CONFIDENCE },
+          });
+        }
+      } catch (err) {
+        console.error('Hugging Face scanner failed:', err.message);
+        errors.push(`huggingface: ${err.message}`);
+      }
+    }
+
+    // 2. Gemini Vision
+    if (gemini.configured) {
+      try {
+        const result = await viaGemini(image, cropType);
+        return res.json({ scanResult: { ...result, source: 'gemini', model: gemini.model } });
+      } catch (err) {
+        console.error('Gemini scanner failed:', err.message);
+        errors.push(`gemini: ${err.message}`);
+        if (hf) {
+          return res.json({
+            scanResult: { ...hf.result, source: 'huggingface', model: plantClassifier.model, lowConfidence: true },
+          });
+        }
+      }
+    }
+
+    // 3. Optional Plant.id
+    if (config.kindwise.plantKey) {
+      try {
+        const result = await viaPlantId(image);
+        return res.json({ scanResult: { ...result, source: 'plant.id' } });
+      } catch (err) {
+        console.error('Plant.id scanner failed:', err.response?.data || err.message);
+        errors.push(`plant.id: ${err.message}`);
+      }
+    }
+
+    const nothingConfigured = !plantClassifier.enabled && !gemini.configured && !config.kindwise.plantKey;
+    const unsupportedCrop = plantClassifier.enabled && !cropKnownToModel(cropType) && !gemini.configured;
+    return res.status(503).json({
+      error: nothingConfigured
+        ? 'No scanner is configured on the server'
+        : unsupportedCrop
+          ? `The offline model does not know ${cropType}. Set GEMINI_API_KEY on the server to scan it.`
+          : 'Disease detection is unavailable right now. Please try again.',
+      errorBn: 'রোগ সনাক্তকরণ এখন সম্ভব হচ্ছে না। কিছুক্ষণ পর আবার চেষ্টা করুন।',
+      details: config.isProduction ? undefined : errors,
+    });
   });
 
   return router;

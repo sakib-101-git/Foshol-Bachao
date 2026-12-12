@@ -3,246 +3,62 @@
  */
 
 import { useState, useRef, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { getToken, getLanguage, saveLanguage, getBatches } from '../utils/localSync';
+import { getLanguage, saveLanguage, getBatches } from '../utils/localSync';
 import Sidebar from '../components/Sidebar';
+import { ai } from '../utils/api';
 import PestIdentifier from '../components/PestIdentifier';
 
-// Convert file to base64
-const fileToBase64 = (file) => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.readAsDataURL(file);
-    reader.onload = () => {
-      // Remove data:image/xxx;base64, prefix
-      const base64 = reader.result.split(',')[1];
-      resolve(base64);
-    };
-    reader.onerror = (error) => reject(error);
-  });
-};
+// Crops the scanner can be told about. The backend sends crops the
+// Hugging Face model knows (potato, tomato, maize...) to that model and the rest to Gemini.
+const SCAN_CROPS = [
+  ['Paddy', 'ধান'], ['Wheat', 'গম'], ['Maize', 'ভুট্টা'], ['Potato', 'আলু'], ['Tomato', 'টমেটো'],
+  ['Onion', 'পেঁয়াজ'], ['Jute', 'পাট'], ['Mango', 'আম'], ['Banana', 'কলা'], ['Chili', 'মরিচ'],
+  ['Mustard', 'সরিষা'], ['Lentils', 'ডাল'], ['Vegetables', 'শাকসবজি'], ['Other', 'অন্যান্য'],
+];
 
-// Deterministic fallback when all APIs fail
-const unavailableResult = () => ({
-  status: 'warning',
-  confidence: 0,
-  label: 'Analysis Unavailable',
-  issueEn: 'Unable to analyze image — check connection and try again',
-  issueBn: 'ছবি বিশ্লেষণ করা সম্ভব হয়নি — সংযোগ পরীক্ষা করুন',
-  recommendationsEn: ['Ensure the backend server is running on port 3002', 'Check your internet connection', 'Try again in a few moments'],
-  recommendationsBn: ['ব্যাকেন্ড সার্ভার পোর্ট ৩০০২-এ চালু আছে কিনা দেখুন', 'ইন্টারনেট সংযোগ পরীক্ষা করুন', 'কিছুক্ষণ পর আবার চেষ্টা করুন']
-});
-
-// Analyze image using Gemini Vision via backend
-const analyzeImageWithAI = async (imageFile, apiToken) => {
-  const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:3002/api';
-
-  const base64 = await new Promise((resolve, reject) => {
+const readAsDataUrl = (file) =>
+  new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(reader.result);
     reader.onerror = reject;
-    reader.readAsDataURL(imageFile);
+    reader.readAsDataURL(file);
   });
 
-  const token = localStorage.getItem('harvestguard_token') || 'demo-token-auto-login';
-  if (!localStorage.getItem('harvestguard_token')) {
-    localStorage.setItem('harvestguard_token', token);
-  }
-
-  const response = await fetch(`${API_BASE}/scanner/analyze`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'Authorization': `Bearer ${token}`
-    },
-    body: JSON.stringify({ image: base64 })
-  });
-
-  if (!response.ok) {
-    const errorData = await response.json().catch(() => ({}));
-    if (response.status === 429) {
-      const wait = errorData.retryAfter || '60s';
-      throw new Error(`রেট লিমিট পৌঁছেছে। ${wait} পর আবার চেষ্টা করুন। (Rate limit — wait ${wait} and retry)`);
+/**
+ * Sends the photo to the backend, which runs the Hugging Face plant disease
+ * model for crops it knows and Gemini Vision for the rest (rice, jute...).
+ */
+const analyzeImageWithAI = async (imageFile, cropType) => {
+  const image = await readAsDataUrl(imageFile);
+  try {
+    const { scanResult } = await ai.scanCrop(image, cropType);
+    return toDisplayResult(scanResult);
+  } catch (err) {
+    if (err.status === 429) {
+      throw new Error('রেট লিমিট পৌঁছেছে। এক মিনিট পর আবার চেষ্টা করুন। (Too many requests, try again in a minute)');
     }
-    throw new Error(errorData.error || errorData.details || `Server error ${response.status}`);
+    throw err;
   }
-
-  const data = await response.json();
-  if (data.roboflowResult) return processRoboflowResult(data.roboflowResult);
-  if (data.geminiResult) return processGeminiResult(data.geminiResult);
-  if (data.results) return processAPIResults(data.results);
-  throw new Error('Unexpected response format from server');
 };
 
-// Process API results
-const processAPIResults = (results) => {
-  if (!Array.isArray(results) || results.length === 0) {
-    throw new Error('INVALID_RESPONSE');
-  }
-
-  // Sort by score
-  const sorted = results.sort((a, b) => b.score - a.score);
-  const topResult = sorted[0];
-  const confidence = Math.round(topResult.score * 100);
-  const label = topResult.label;
-
-  // Determine health status based on label
-  let status = 'fresh';
-  let issueEn = 'None detected';
-  let issueBn = 'কিছু পাওয়া যায়নি';
-
-  const lowerLabel = label.toLowerCase();
-  
-  // Check for healthy indicators
-  const isHealthy = lowerLabel.includes('healthy') || 
-                    lowerLabel.includes('fresh') ||
-                    lowerLabel.includes('normal');
-
-  // Check for disease/problem indicators
-  const hasDisease = lowerLabel.includes('disease') ||
-                     lowerLabel.includes('rust') ||
-                     lowerLabel.includes('spot') ||
-                     lowerLabel.includes('blight') ||
-                     lowerLabel.includes('rot') ||
-                     lowerLabel.includes('mold') ||
-                     lowerLabel.includes('wilt') ||
-                     lowerLabel.includes('virus') ||
-                     lowerLabel.includes('bacteria') ||
-                     lowerLabel.includes('fungal') ||
-                     lowerLabel.includes('leaf_') ||
-                     lowerLabel.includes('_leaf') ||
-                     lowerLabel.includes('scab') ||
-                     lowerLabel.includes('mildew') ||
-                     lowerLabel.includes('mosaic') ||
-                     lowerLabel.includes('curl');
-
-  if (isHealthy && confidence > 60) {
-    status = 'fresh';
-    issueEn = 'Plant appears healthy';
-    issueBn = 'গাছ সুস্থ দেখাচ্ছে';
-  } else if (hasDisease) {
-    status = confidence > 70 ? 'rotten' : 'warning';
-    issueEn = formatLabel(label);
-    issueBn = formatLabel(label);
-  } else {
-    status = confidence > 50 ? 'warning' : 'fresh';
-    issueEn = formatLabel(label);
-    issueBn = formatLabel(label);
-  }
-
-  // Generate recommendations based on status
-  let recommendationsEn = [];
-  let recommendationsBn = [];
-
-  if (status === 'fresh') {
-    recommendationsEn = [
-      'Plant appears healthy',
-      'Continue current care practices',
-      'Monitor regularly for changes',
-      'Ensure proper watering and sunlight'
-    ];
-    recommendationsBn = [
-      'গাছ সুস্থ দেখাচ্ছে',
-      'বর্তমান পরিচর্যা চালিয়ে যান',
-      'নিয়মিত পরিবর্তন পর্যবেক্ষণ করুন',
-      'সঠিক জল ও সূর্যালোক নিশ্চিত করুন'
-    ];
-  } else if (status === 'warning') {
-    recommendationsEn = [
-      'Potential issue detected',
-      'Monitor plant closely',
-      'Check for pests or nutrient deficiency',
-      'Consider consulting an expert',
-      'Improve drainage if soil is wet'
-    ];
-    recommendationsBn = [
-      'সম্ভাব্য সমস্যা সনাক্ত হয়েছে',
-      'গাছ ভালোভাবে পর্যবেক্ষণ করুন',
-      'পোকা বা পুষ্টির অভাব পরীক্ষা করুন',
-      'বিশেষজ্ঞের পরামর্শ নিন',
-      'মাটি ভেজা হলে নিষ্কাশন উন্নত করুন'
-    ];
-  } else {
-    recommendationsEn = [
-      'Disease detected - take action',
-      'Remove affected leaves/parts',
-      'Apply appropriate treatment',
-      'Isolate from healthy plants',
-      'Improve air circulation',
-      'Consult agricultural expert'
-    ];
-    recommendationsBn = [
-      'রোগ সনাক্ত - পদক্ষেপ নিন',
-      'আক্রান্ত পাতা/অংশ সরান',
-      'উপযুক্ত চিকিৎসা প্রয়োগ করুন',
-      'সুস্থ গাছ থেকে আলাদা করুন',
-      'বায়ু চলাচল উন্নত করুন',
-      'কৃষি বিশেষজ্ঞের পরামর্শ নিন'
-    ];
-  }
-
-  return {
-    status,
-    confidence,
-    label: formatLabel(label),
-    rawLabel: label,
-    allResults: sorted.slice(0, 5),
-    issueEn,
-    issueBn,
-    recommendationsEn,
-    recommendationsBn
-  };
-};
-
-// Process Roboflow disease detection result
-const processRoboflowResult = (rf) => {
+// Map the backend's scan result to what this page displays
+const toDisplayResult = (scan) => {
+  if (!scan) throw new Error('Unexpected response from the server');
   const statusMap = { healthy: 'fresh', warning: 'warning', diseased: 'rotten' };
-  const status = statusMap[rf.status] || 'warning';
   return {
-    status,
-    confidence: rf.confidence || 0,
-    label: rf.diseaseName || 'Unknown',
-    diseaseNameBn: rf.diseaseNameBn || 'অজানা',
-    severity: rf.severity || 'Low',
-    severityBn: rf.severityBn || 'কম',
-    description: rf.description || '',
-    descriptionEn: rf.descriptionEn || rf.description || '',
-    treatmentPlan: rf.treatmentPlan || null,
-    issueEn: rf.diseaseName || 'Unknown',
-    issueBn: rf.diseaseNameBn || 'অজানা',
-    source: 'roboflow'
+    status: statusMap[scan.status] || 'warning',
+    confidence: scan.confidence || 0,
+    label: scan.diseaseName || 'Unknown',
+    diseaseNameBn: scan.diseaseNameBn || 'অজানা',
+    severity: scan.severity || 'Low',
+    severityBn: scan.severityBn || 'কম',
+    description: scan.description || '',
+    descriptionEn: scan.descriptionEn || scan.description || '',
+    treatmentPlan: scan.treatmentPlan || null,
+    allPredictions: scan.allPredictions || [],
+    lowConfidence: Boolean(scan.lowConfidence),
+    source: scan.source,
   };
-};
-
-// Process Gemini Vision disease detection result
-const processGeminiResult = (gemini) => {
-  const statusMap = { healthy: 'fresh', warning: 'warning', diseased: 'rotten' };
-  const status = statusMap[gemini.status] || 'warning';
-  return {
-    status,
-    confidence: gemini.confidence || 75,
-    label: gemini.diseaseName || 'Unknown',
-    diseaseNameBn: gemini.diseaseNameBn || 'অজানা',
-    severity: gemini.severity || 'Low',
-    severityBn: gemini.severityBn || 'কম',
-    description: gemini.description || '',
-    treatmentPlan: gemini.treatmentPlan || null,
-    issueEn: gemini.diseaseName || 'Unknown',
-    issueBn: gemini.diseaseNameBn || 'অজানা',
-    recommendationsEn: gemini.treatmentPlan?.immediateBn || [],
-    recommendationsBn: gemini.treatmentPlan?.immediateBn || [],
-    source: 'gemini-vision'
-  };
-};
-
-// Format label for display
-const formatLabel = (label) => {
-  return label
-    .replace(/_/g, ' ')
-    .replace(/\s+/g, ' ')
-    .split(' ')
-    .map(word => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
-    .join(' ');
 };
 
 function CropScanner() {
@@ -258,36 +74,14 @@ function CropScanner() {
   const [dragActive, setDragActive] = useState(false);
   const [batches, setBatches] = useState([]);
   const [diseaseLocalLang, setDiseaseLocalLang] = useState(getLanguage());
+  const [scanCrop, setScanCrop] = useState('');
   const fileInputRef = useRef(null);
-  const navigate = useNavigate();
 
   // Helper for disease section text (uses its own toggle)
   const td = (bn, en) => diseaseLocalLang === 'bn' ? bn : en;
   
   useEffect(() => {
     setBatches(getBatches());
-  }, []);
-  
-  // Get API token from environment
-  const API_TOKEN = import.meta.env.VITE_HF_TOKEN;
-  
-  // Debug: log token status
-  useEffect(() => {
-    console.log('API Token check:', API_TOKEN ? 'Token found' : 'No token');
-  }, []);
-  
-  // No authentication required
-  useEffect(() => {
-    // Auto-set demo user if needed
-    const storedUser = localStorage.getItem('harvestguard_user');
-    if (!storedUser) {
-      const demoUser = {
-        id: 'demo-farmer-001',
-        email: 'demo@harvestguard.com',
-        name: 'Demo Farmer'
-      };
-      localStorage.setItem('harvestguard_user', JSON.stringify(demoUser));
-    }
   }, []);
   
   const toggleLang = () => {
@@ -334,7 +128,7 @@ function CropScanner() {
     setModelLoading(false);
     
     try {
-      const analysisResult = await analyzeImageWithAI(selectedImage, API_TOKEN);
+      const analysisResult = await analyzeImageWithAI(selectedImage, scanCrop || cropType);
       setResult(analysisResult);
       setAnalyzing(false);
     } catch (err) {
@@ -489,6 +283,22 @@ function CropScanner() {
                   </div>
 
                   {!result && !analyzing && !modelLoading && (
+                    <label style={{ display: 'block', margin: '12px 0 4px', fontSize: 14, color: '#374151' }}>
+                      {td('কোন ফসলের ছবি?', 'Which crop is this?')}{' '}
+                      <select
+                        value={scanCrop || cropType}
+                        onChange={(e) => setScanCrop(e.target.value)}
+                        style={{ marginLeft: 8, padding: '6px 10px', borderRadius: 8, border: '1px solid #d1d5db' }}
+                      >
+                        {!SCAN_CROPS.some(([id]) => id === cropType) && <option value={cropType}>{cropType}</option>}
+                        {SCAN_CROPS.map(([id, bn]) => (
+                          <option key={id} value={id}>{td(bn, id)}</option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  {!result && !analyzing && !modelLoading && (
                     <div style={styles.actions}>
                       <button style={styles.analyzeBtn} onClick={handleAnalyze}>
                         🔍 {td('বিশ্লেষণ করুন', 'Analyze')}
@@ -548,6 +358,12 @@ function CropScanner() {
                         </div>
                         <span style={styles.confValue}>{result.confidence}%</span>
                       </div>
+                      {result.lowConfidence && (
+                        <p style={{ fontSize: 13, color: '#b45309', marginTop: 6 }}>
+                          {td('মডেল নিশ্চিত নয়। আরও কাছ থেকে পরিষ্কার ছবি তুলে আবার চেষ্টা করুন।',
+                            'The model is not sure. Try a closer, clearer photo of one leaf.')}
+                        </p>
+                      )}
                     </div>
 
                     {/* Description */}

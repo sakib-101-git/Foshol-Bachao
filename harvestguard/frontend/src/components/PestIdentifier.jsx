@@ -1,11 +1,11 @@
 import { useState } from 'react';
 
-const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:3002/api';
+import { ai } from '../utils/api';
 
 function PestIdentifier({ cropType, location, lang: parentLang = 'bn' }) {
   const [localLang, setLocalLang] = useState(parentLang);
   const [imagePreview, setImagePreview] = useState(null);
-  const [selectedImage, setSelectedImage] = useState(null);
+  const [, setSelectedImage] = useState(null);
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
@@ -57,25 +57,7 @@ function PestIdentifier({ cropType, location, lang: parentLang = 'bn' }) {
     setResult(null);
 
     try {
-      const response = await fetch(`${API_BASE}/pest/identify`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${localStorage.getItem('harvestguard_token') || 'demo-token-auto-login'}`
-        },
-        body: JSON.stringify({
-          imageBase64: imagePreview,
-          cropType: cropType || 'Unknown',
-          location: location || 'Bangladesh'
-        })
-      });
-
-      if (!response.ok) {
-        const err = await response.json().catch(() => ({}));
-        throw new Error(err.error || `Server error ${response.status}`);
-      }
-
-      const data = await response.json();
+      const data = await ai.identifyPest(imagePreview, cropType || 'Unknown', location || 'Bangladesh');
       setResult(data);
     } catch (err) {
       setError(err.message || t('পোকা শনাক্ত করতে ব্যর্থ', 'Failed to identify pest'));

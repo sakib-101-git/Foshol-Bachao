@@ -2,7 +2,6 @@ import { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { auth } from '../utils/api';
 import { saveToken, saveUser, saveLanguage, getLanguage } from '../utils/localSync';
-import { t } from '../utils/translations';
 import LanguageToggle from '../components/LanguageToggle';
 import './Auth.css';
 
@@ -16,6 +15,11 @@ function Login() {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
+  // Return to the page that asked for a login, but only within this site.
+  const nextPath = () => {
+    const next = new URLSearchParams(window.location.search).get('next');
+    return next && next.startsWith('/') && !next.startsWith('//') ? next : '/dashboard';
+  };
   
   const toggleLang = () => {
     const newLang = lang === 'bn' ? 'en' : 'bn';
@@ -32,7 +36,7 @@ function Login() {
       const data = await auth.login(email, password);
       saveToken(data.token);
       saveUser(data.user);
-      navigate('/dashboard');
+      navigate(nextPath());
     } catch (err) {
       console.error('Login error:', err);
       const errorMsg = err.message || (lang === 'bn' ? 'ভুল ইমেইল বা পাসওয়ার্ড' : 'Invalid email or password');
@@ -51,7 +55,7 @@ function Login() {
       const data = await auth.login('demo@harvestguard.com', 'demo123');
       saveToken(data.token);
       saveUser(data.user);
-      navigate('/dashboard');
+      navigate(nextPath());
     } catch (err) {
       console.error('Demo login error:', err);
       const errorMsg = err.message || (lang === 'bn' ? 'ডেমো লগইন ব্যর্থ' : 'Demo login failed');

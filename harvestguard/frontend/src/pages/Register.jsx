@@ -20,6 +20,11 @@ function Register() {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
   const navigate = useNavigate();
+  // Return to the page that asked for a login, but only within this site.
+  const nextPath = () => {
+    const next = new URLSearchParams(window.location.search).get('next');
+    return next && next.startsWith('/') && !next.startsWith('//') ? next : '/dashboard';
+  };
   
   const toggleLang = () => {
     const newLang = lang === 'bn' ? 'en' : 'bn';
@@ -48,7 +53,7 @@ function Register() {
       const data = await auth.register(formData);
       saveToken(data.token);
       saveUser(data.user);
-      navigate('/dashboard');
+      navigate(nextPath());
     } catch (err) {
       setError(err.message || (lang === 'bn' ? 'নিবন্ধন ব্যর্থ হয়েছে' : 'Registration failed'));
     } finally {

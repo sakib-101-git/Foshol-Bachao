@@ -20,7 +20,7 @@ function computeRiskLevel(userBatches) {
   return ['Low', 'Medium', 'High'][highest];
 }
 
-module.exports = function(db) {
+module.exports = function usersRoutes({ store }) {
   const router = express.Router();
 
   /**
@@ -28,9 +28,9 @@ module.exports = function(db) {
    * Returns anonymized active farmers for the risk map.
    * Includes computed risk level. No emails, phones, or full IDs exposed.
    */
-  router.get('/active', (req, res) => {
+  router.get('/active', async (req, res) => {
     try {
-      const allBatches = (db.data && db.data.batches) || [];
+      const allBatches = await store.listAllBatches();
 
       // Group batches by userId
       const byUser = new Map();
@@ -78,3 +78,5 @@ module.exports = function(db) {
 
   return router;
 };
+
+module.exports.computeRiskLevel = computeRiskLevel;

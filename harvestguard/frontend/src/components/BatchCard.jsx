@@ -1,4 +1,4 @@
-import { t, translations } from '../utils/translations';
+import { translations } from '../utils/translations';
 
 /**
  * Get translated storage type

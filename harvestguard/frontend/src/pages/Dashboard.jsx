@@ -3,11 +3,10 @@
  */
 
 import { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { batches as batchesApi } from '../utils/api';
+import { batches as batchesApi, auth as authApi } from '../utils/api';
 import { 
-  getUser, 
-  getToken, 
+  getUser,
+  saveUser,
   getLanguage, 
   saveLanguage,
   getBatches,
@@ -21,7 +20,6 @@ import {
 import { exportComprehensivePDF } from '../utils/csvExport';
 import { weather } from '../utils/api';
 import LanguageSelectionModal from '../components/LanguageSelectionModal';
-import { t } from '../utils/translations';
 import Sidebar from '../components/Sidebar';
 import BatchCard from '../components/BatchCard';
 import BatchForm from '../components/BatchForm';
@@ -76,22 +74,15 @@ function Dashboard() {
   const [isOnline, setIsOnline] = useState(navigator.onLine);
   const [showLangModal, setShowLangModal] = useState(false);
   const [generatingPDF, setGeneratingPDF] = useState(false);
-  const navigate = useNavigate();
   
-  // Auto-set demo user - no authentication required
+  // Refresh the profile from the server (the login stored a copy locally).
   useEffect(() => {
-    const demoUser = {
-      id: 'demo-farmer-001',
-      email: 'demo@harvestguard.com',
-      name: 'Demo Farmer',
-      preferredLanguage: lang
-    };
-    if (!user) {
-      setUser(demoUser);
-      localStorage.setItem('harvestguard_user', JSON.stringify(demoUser));
-    }
-  }, [lang, user]);
-  
+    if (!navigator.onLine) return;
+    authApi.getMe()
+      .then((data) => { setUser(data.user); saveUser(data.user); })
+      .catch(() => {});
+  }, []);
+
   useEffect(() => {
     const handleOnline = () => setIsOnline(true);
     const handleOffline = () => setIsOnline(false);
@@ -105,26 +96,38 @@ function Dashboard() {
     };
   }, []);
   
+  // Server batches plus any batch saved offline that the server hasn't got yet.
+  const mergeWithUnsynced = (serverBatches) => {
+    const serverIds = new Set(serverBatches.map((b) => b.id));
+    const pending = getUnsyncedBatches().filter((b) => !serverIds.has(b.id));
+    return [...pending, ...serverBatches];
+  };
+
   useEffect(() => {
     async function loadBatches() {
-      const localBatches = getBatches();
-      setBatches(localBatches);
-      
+      setBatches(getBatches());
+
       if (isOnline) {
         try {
+          if (getUnsyncedBatches().length > 0) {
+            const result = await batchesApi.sync(getUnsyncedBatches());
+            markBatchesSynced([...(result.syncedIds || []), ...(result.rejectedIds || [])]);
+            saveLastSync();
+          }
           const data = await batchesApi.getAll();
-          setBatches(data.batches);
-          saveBatches(data.batches);
+          const merged = mergeWithUnsynced(data.batches);
+          setBatches(merged);
+          saveBatches(merged);
         } catch (err) {
           console.error('Failed to fetch batches:', err);
         }
       }
       setLoading(false);
     }
-    
+
     loadBatches();
   }, [isOnline]);
-  
+
   const toggleLang = () => {
     const newLang = lang === 'bn' ? 'en' : 'bn';
     setLang(newLang);
@@ -154,8 +157,11 @@ function Dashboard() {
       addUnsyncedBatch(newBatch);
     }
     
-    setBatches(prev => [newBatch, ...prev]);
-    saveBatches([newBatch, ...batches]);
+    setBatches(prev => {
+      const next = [newBatch, ...prev.filter((b) => b.id !== newBatch.id)];
+      saveBatches(next);
+      return next;
+    });
     setShowForm(false);
   };
   
@@ -166,12 +172,14 @@ function Dashboard() {
     setSyncing(true);
     try {
       const data = await batchesApi.sync(unsynced);
-      markBatchesSynced(data.syncedIds);
+      // Rejected batches (invalid, or an id the server already uses) would never sync, so drop them from the queue.
+      markBatchesSynced([...(data.syncedIds || []), ...(data.rejectedIds || [])]);
       saveLastSync();
-      
+
       const freshData = await batchesApi.getAll();
-      setBatches(freshData.batches);
-      saveBatches(freshData.batches);
+      const merged = mergeWithUnsynced(freshData.batches);
+      setBatches(merged);
+      saveBatches(merged);
     } catch (err) {
       console.error('Sync failed:', err);
     } finally {

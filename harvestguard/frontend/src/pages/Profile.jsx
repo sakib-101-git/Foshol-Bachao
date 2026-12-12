@@ -1,13 +1,10 @@
 import { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
 import { exportApi, batches as batchesApi } from '../utils/api';
 import { 
   getUser, 
-  getToken, 
   getLanguage, 
   saveLanguage,
-  getBatches,
-  clearAll 
+  getBatches
 } from '../utils/localSync';
 import Sidebar from '../components/Sidebar';
 import BadgeList from '../components/BadgeList';
@@ -17,24 +14,10 @@ import BadgeList from '../components/BadgeList';
  */
 function Profile() {
   const [lang, setLang] = useState(getLanguage());
-  const [user, setUser] = useState(getUser());
+  const [user] = useState(getUser());
   const [badges, setBadges] = useState([]);
   const [lossStats, setLossStats] = useState(null);
   const [loading, setLoading] = useState(true);
-  const navigate = useNavigate();
-  
-  // No authentication required - auto-set demo user
-  useEffect(() => {
-    if (!user) {
-      const demoUser = {
-        id: 'demo-farmer-001',
-        email: 'demo@harvestguard.com',
-        name: 'Demo Farmer',
-        preferredLanguage: getLanguage()
-      };
-      setUser(demoUser);
-    }
-  }, [user]);
   
   useEffect(() => {
     async function loadData() {
@@ -58,11 +41,6 @@ function Profile() {
     const newLang = lang === 'bn' ? 'en' : 'bn';
     setLang(newLang);
     saveLanguage(newLang);
-  };
-  
-  const handleLogout = () => {
-    clearAll();
-    navigate('/');
   };
   
   const batches = getBatches();
